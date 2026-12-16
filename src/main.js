@@ -2,13 +2,15 @@ import './style.css';
 import { FidelityFXSort } from './sorting/FidelityFXSort.js';
 import { DeviceRadixSort } from './sorting/DeviceRadixSort.js';
 import { OneSweep } from './sorting/OneSweep.js';
-import { generateTestData, validateSort, compareArrays, formatTime, formatNumber } from './utils.js';
+import { generateTestData, validateSort, compareArrays, formatTime, formatNumber, probeSubgroupSizes } from './utils.js';
 
 // WebGPU device and context
 let device = null;
 let fidelityFXSort = null;
 let deviceRadixSort = null;
 let oneSweep = null;
+let subgroupSizeControlSupported = false;
+let availableSubgroupSizes = [];
 
 // Initialize the application
 async function init() {
@@ -44,6 +46,11 @@ async function init() {
             <option value="onesweep">OneSweep Only</option>
             <option value="javascript">JavaScript Only</option>
           </select>
+          <label for="subgroup-size-select" class="block text-sm text-gray-400 mt-4 mb-1">Subgroup size</label>
+          <select id="subgroup-size-select" disabled class="w-full bg-gray-700 border border-gray-600 rounded-lg px-4 py-2 text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50">
+            <option value="auto">Auto (driver selects)</option>
+          </select>
+          <p id="subgroup-size-hint" class="text-sm text-gray-400 mt-2">Checking subgroup-size-control support...</p>
           <p class="text-sm text-gray-400 mt-3">DeviceRadixSort and OneSweep require subgroup sizes ≥ 16 lanes.</p>
         </div>
         <!-- Array Size -->
@@ -112,6 +119,10 @@ async function initWebGPU() {
 
     // Request device with necessary features
     const features = ['subgroups'];
+    subgroupSizeControlSupported = adapter.features.has('subgroup-size-control');
+    if (subgroupSizeControlSupported) {
+      features.push('subgroup-size-control');
+    }
     if (adapter.features.has('timestamp-query')) {
       features.push('timestamp-query');
     }
@@ -123,11 +134,18 @@ async function initWebGPU() {
       }
     });
 
+    availableSubgroupSizes = [];
+    if (subgroupSizeControlSupported) {
+      statusEl.innerHTML = '<p class="text-sm text-blue-400">Probing selectable subgroup sizes...</p>';
+      availableSubgroupSizes = await probeSubgroupSizes(device);
+    }
+    updateSubgroupSizeSelect();
+
     // Initialize sorting algorithms
     statusEl.innerHTML = '<p class="text-sm text-blue-400">Initializing sorting algorithms...</p>';
     
     const maxKeys = 10000000; // 10M elements max
-    fidelityFXSort = new FidelityFXSort(device, maxKeys);
+    fidelityFXSort = new FidelityFXSort(device, maxKeys, { subgroupSizes: availableSubgroupSizes });
     await fidelityFXSort.init();
     // DeviceRadixSort and OneSweep will be initialized on-demand when running tests
 
@@ -165,12 +183,16 @@ async function initWebGPU() {
     const workgroupStorage = workgroupStorageValue === 'n/a'
       ? 'unavailable'
       : `${workgroupStorageValue} bytes`;
+    const selectableSubgroups = subgroupSizeControlSupported
+      ? (availableSubgroupSizes.length ? availableSubgroupSizes.join(', ') : 'none')
+      : 'unavailable';
 
     statusEl.innerHTML = `
       <div class="text-sm space-y-1">
         <p class="text-green-400">✓ WebGPU initialized</p>
         <p class="text-gray-300"><span class="text-gray-400">Features:</span> ${features.join(', ')}</p>
         <p class="text-gray-300"><span class="text-gray-400">Subgroup size range:</span> ${subgroupRange}</p>
+        <p class="text-gray-300"><span class="text-gray-400">Selectable subgroup sizes:</span> ${selectableSubgroups}</p>
         <p class="text-gray-300"><span class="text-gray-400">Workgroup storage:</span> ${workgroupStorage}</p>
         ${warnings.join('')}
       </div>
@@ -183,10 +205,34 @@ async function initWebGPU() {
   }
 }
 
+function updateSubgroupSizeSelect() {
+  const select = document.getElementById('subgroup-size-select');
+  const hint = document.getElementById('subgroup-size-hint');
+  if (!select || !hint) return;
+
+  const options = ['<option value="auto">Auto (driver selects)</option>'];
+  for (const size of availableSubgroupSizes) {
+    options.push(`<option value="${size}">${formatNumber(size)} lanes (forced)</option>`);
+  }
+  select.innerHTML = options.join('');
+
+  if (!subgroupSizeControlSupported) {
+    select.disabled = true;
+    hint.textContent = 'subgroup-size-control is not supported; using automatic subgroup size.';
+  } else if (availableSubgroupSizes.length === 0) {
+    select.disabled = true;
+    hint.textContent = 'No selectable subgroup sizes (16, 32, 64) are supported; using automatic subgroup size.';
+  } else {
+    select.disabled = false;
+    hint.textContent = 'Auto uses the driver-selected subgroup size, or force a specific size.';
+  }
+}
+
 function setupEventListeners() {
   const runButton = document.getElementById('run-sort');
   const algorithmSelect = document.getElementById('algorithm-select');
   const arraySizeInput = document.getElementById('array-size');
+  const subgroupSizeSelect = document.getElementById('subgroup-size-select');
 
   runButton.addEventListener('click', async () => {
     if (!device) {
@@ -196,18 +242,21 @@ function setupEventListeners() {
 
     const mode = algorithmSelect.value;
     const arraySize = parseInt(arraySizeInput.value);
+    const requestedSubgroupSize = subgroupSizeSelect.value === 'auto'
+      ? 0
+      : Number(subgroupSizeSelect.value);
 
     runButton.disabled = true;
     runButton.textContent = 'Running...';
 
-    await runSortingTest(mode, arraySize);
+    await runSortingTest(mode, arraySize, requestedSubgroupSize);
 
     runButton.disabled = false;
     runButton.textContent = 'Run Comparison';
   });
 }
 
-async function runSortingTest(mode, arraySize) {
+async function runSortingTest(mode, arraySize, requestedSubgroupSize = 0) {
   const resultsEl = document.getElementById('results');
   resultsEl.innerHTML = '<p class="text-blue-400">Generating test data...</p>';
 
@@ -216,12 +265,12 @@ async function runSortingTest(mode, arraySize) {
 
     if (mode === 'all' || mode === 'deviceradix') {
       if (deviceRadixSort) deviceRadixSort.destroy();
-      deviceRadixSort = new DeviceRadixSort(device, maxKeys);
+      deviceRadixSort = new DeviceRadixSort(device, maxKeys, { subgroupSizes: availableSubgroupSizes });
       await deviceRadixSort.init();
     }
     if (mode === 'all' || mode === 'onesweep') {
       if (oneSweep) oneSweep.destroy();
-      oneSweep = new OneSweep(device, maxKeys);
+      oneSweep = new OneSweep(device, maxKeys, { subgroupSizes: availableSubgroupSizes });
       await oneSweep.init();
     }
 
@@ -248,34 +297,37 @@ async function runSortingTest(mode, arraySize) {
 
     // Run FidelityFX sort
     if (mode === 'all' || mode === 'fidelityfx') {
-      const { sorted, gpuTime } = await fidelityFXSort.sort(data);
+      const result = await fidelityFXSort.sort(data, requestedSubgroupSize);
       results.fidelityfx = {
-        time: gpuTime,
-        sorted,
-        valid: validateSort(sorted)
+        time: result.gpuTime,
+        sorted: result.sorted,
+        valid: validateSort(result.sorted),
+        requestedSubgroupSize: result.requestedSubgroupSize
       };
     }
 
     // Run DeviceRadixSort
     if (mode === 'all' || mode === 'deviceradix') {
-      const { sorted, gpuTime, subgroupSizes } = await deviceRadixSort.sort(data);
+      const result = await deviceRadixSort.sort(data, requestedSubgroupSize);
       results.deviceradix = {
-        time: gpuTime,
-        sorted,
-        valid: validateSort(sorted),
-        subgroupSizes
+        time: result.gpuTime,
+        sorted: result.sorted,
+        valid: validateSort(result.sorted),
+        subgroupSizes: result.subgroupSizes,
+        requestedSubgroupSize: result.requestedSubgroupSize
       };
     }
 
     // Run OneSweep
     if (mode === 'all' || mode === 'onesweep') {
-      const { sorted, gpuTime, subgroupSize, shaderVariant } = await oneSweep.sort(data);
+      const result = await oneSweep.sort(data, requestedSubgroupSize);
       results.onesweep = {
-        time: gpuTime,
-        sorted,
-        valid: validateSort(sorted),
-        subgroupSize,
-        shaderVariant
+        time: result.gpuTime,
+        sorted: result.sorted,
+        valid: validateSort(result.sorted),
+        subgroupSize: result.subgroupSize,
+        shaderVariant: result.shaderVariant,
+        requestedSubgroupSize: result.requestedSubgroupSize
       };
     }
 
@@ -343,6 +395,7 @@ function displayResults(results, arraySize) {
     const speedup = baseline / results.fidelityfx.time;
     const throughput = (arraySize / (results.fidelityfx.time / 1000)) / 1_000_000; // MKeys/s
     const zeroWarning = results.fidelityfx.valid.zeroCount === arraySize ? 'Output is all zeros!' : null;
+    const requestedSubgroup = results.fidelityfx.requestedSubgroupSize;
     html += createResultRow(
       'FidelityFX Radix Sort',
       results.fidelityfx.time,
@@ -351,7 +404,12 @@ function displayResults(results, arraySize) {
       throughput,
       '#4ade80',
       fastest,
-      { warning: zeroWarning }
+      {
+        warning: zeroWarning,
+        inline: requestedSubgroup
+          ? [{ label: 'Forced subgroup', value: `${formatNumber(requestedSubgroup)} lanes` }]
+          : []
+      }
     );
   }
 
@@ -364,6 +422,17 @@ function displayResults(results, arraySize) {
       value: `${formatNumber(size)} lanes`
     }));
     const uniqueSizes = [...new Set((results.deviceradix.subgroupSizes || []).map(item => item.size))];
+    const requestedSubgroup = results.deviceradix.requestedSubgroupSize;
+    const inline = [];
+    if (requestedSubgroup) {
+      inline.push({ label: 'Forced subgroup', value: `${formatNumber(requestedSubgroup)} lanes` });
+    }
+    if (uniqueSizes.length) {
+      inline.push({
+        label: requestedSubgroup ? 'Active subgroup' : 'Detected subgroup',
+        value: uniqueSizes.map(size => `${formatNumber(size)} lanes`).join(', ')
+      });
+    }
     html += createResultRow(
       'DeviceRadixSort',
       results.deviceradix.time,
@@ -374,9 +443,7 @@ function displayResults(results, arraySize) {
       fastest,
       {
         warning: zeroWarning,
-        inline: uniqueSizes.length
-          ? [{ label: 'Detected subgroup', value: `${uniqueSizes.map(size => `${formatNumber(size)} lanes`).join(', ')}` }]
-          : [],
+        inline,
         collapsible: subgroupExtras.length
           ? {
               summary: 'Show per-pass subgroup lanes',
@@ -392,6 +459,17 @@ function displayResults(results, arraySize) {
     const speedup = baseline / results.onesweep.time;
     const throughput = (arraySize / (results.onesweep.time / 1000)) / 1_000_000; // MKeys/s
     const zeroWarning = results.onesweep.valid.zeroCount === arraySize ? 'Output is all zeros!' : null;
+    const requestedSubgroup = results.onesweep.requestedSubgroupSize;
+    const inline = [];
+    if (requestedSubgroup) {
+      inline.push({ label: 'Forced subgroup', value: `${formatNumber(requestedSubgroup)} lanes` });
+    }
+    if (results.onesweep.subgroupSize) {
+      inline.push({
+        label: requestedSubgroup ? 'Active subgroup' : 'Detected subgroup',
+        value: `${formatNumber(results.onesweep.subgroupSize)} lanes${results.onesweep.shaderVariant ? ` (${results.onesweep.shaderVariant})` : ''}`
+      });
+    }
     html += createResultRow(
       'OneSweep',
       results.onesweep.time,
@@ -402,12 +480,7 @@ function displayResults(results, arraySize) {
       fastest,
       {
         warning: zeroWarning,
-        inline: results.onesweep.subgroupSize
-          ? [{
-              label: 'Detected subgroup',
-              value: `${formatNumber(results.onesweep.subgroupSize)} lanes${results.onesweep.shaderVariant ? ` (${results.onesweep.shaderVariant})` : ''}`
-            }]
-          : []
+        inline
       }
     );
   }

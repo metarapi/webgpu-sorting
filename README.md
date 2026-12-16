@@ -27,16 +27,20 @@ A [browser-based](https://metarapi.github.io/webgpu-sorting/) harness that valid
 - Configurable problem sizes up to limits permitted by device caps such as maxBufferSize and maxStorageBufferBindingSize.
 - Mode selection: run-all or per-algorithm execution for FidelityFX, DeviceRadixSort, OneSweep, or CPU-only.
 - Automatic OneSweep variant selection by detected subgroup size range to balance portability and performance.
+- Optional forced subgroup size selection via `subgroup-size-control`: available sizes among 16/32/64 are probed on the device, and pipeline variants for Auto plus each available size are pre-built at initialization.
 
 ## Requirements
 
 - Browser/runtime with WebGPU subgroups available; broadly available in Chrome 134+, earlier versions offered experimental support with limitations.
 - Device feature “subgroups” requested at device creation and “enable subgroups;” present in WGSL modules that use subgroup intrinsics.
+- The `subgroup-size-control` feature is requested opportunistically. When available, the UI offers Auto plus any of 16/32/64 that successfully create a pipeline on the device; otherwise only Auto is used.
 - For timestamped profiling, request and use the timestamp-query feature with guarded code paths.
 
 ## Subgroup sizes and variants
 
 The app detects the supported subgroup range using adapter info and device limits (min/max subgroup size) and records the effective subgroup size per dispatch.
+
+When `subgroup-size-control` is available, the app probes the allowed sizes (16, 32, 64) by creating a pipeline with `@subgroup_size(N)` for each and offers the successful ones in the Subgroup size selector. Pipeline variants for Auto and every available requested size are pre-built during each algorithm's initialization; selecting a size only chooses among them. Shaders are compiled with `enable subgroup_size_control;` and `@subgroup_size(N)` on their compute entry points, while still using `@builtin(subgroup_size)` and `@builtin(subgroup_invocation_id)` at runtime.
 
 OneSweep ships dedicated variants for 16, 32, and 64 lanes. The ballot logic in WLMS remains subgroup-agnostic, but the implementation requires at least 16 lanes.
 
@@ -56,6 +60,7 @@ Visit the local preview address and verify that the device reports the expected 
 ## Usage notes
 
 - Select algorithms individually or run all; the result panel shows per-pass timings (if timestamp queries are enabled), correctness, and relative speedup.
+- Select Auto or a forced subgroup size (when `subgroup-size-control` is supported); results show the forced subgroup alongside the active/detected subgroup reported by the shaders.
 - The harness records the subgroup size observed per dispatch so you can correlate correctness and performance with the active wave width.
 - For large arrays, ensure device limits requested at creation time are sufficient for buffer sizes and binding sizes required by chosen problem size.
 

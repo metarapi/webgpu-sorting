@@ -164,3 +164,65 @@ export async function loadShader(path) {
   }
   return await response.text();
 }
+
+/**
+ * Subgroup sizes supported by the sorting shaders when forcing via subgroup-size-control.
+ */
+export const ALLOWED_SUBGROUP_SIZES = [16, 32, 64];
+
+/**
+ * Add the subgroup_size_control extension and force a specific subgroup size on all
+ * compute entry points in a WGSL source. Passing 0/undefined returns the source unchanged.
+ * @param {string} source - WGSL source
+ * @param {number} subgroupSize - Requested subgroup size (power of two)
+ * @returns {string} Modified WGSL source
+ */
+export function addSubgroupSizeControl(source, subgroupSize) {
+  if (!subgroupSize) {
+    return source;
+  }
+  const forcedSource = source.replace(
+    /(@compute\s+@workgroup_size\([^)]*\))/g,
+    (match) => `${match} @subgroup_size(${subgroupSize})`
+  );
+  return `enable subgroup_size_control;\n${forcedSource}`;
+}
+
+/**
+ * Probe which of the allowed subgroup sizes can actually be requested on this device.
+ * Adapter min/max values do not guarantee that every size in the range can be requested,
+ * so pipeline creation is the only reliable check.
+ * @param {GPUDevice} device - WebGPU device with subgroup-size-control enabled
+ * @param {number[]} candidates - Subgroup sizes to test
+ * @returns {Promise<number[]>} Subgroup sizes that produced a valid pipeline
+ */
+export async function probeSubgroupSizes(device, candidates = ALLOWED_SUBGROUP_SIZES) {
+  const supported = [];
+  for (const subgroupSize of candidates) {
+    const code = `enable subgroups;
+enable subgroup_size_control;
+
+@compute @workgroup_size(64, 1, 1) @subgroup_size(${subgroupSize})
+fn main() {}
+`;
+    device.pushErrorScope('validation');
+    let pipeline = null;
+    try {
+      const module = device.createShaderModule({
+        label: `Subgroup size ${subgroupSize} probe`,
+        code
+      });
+      pipeline = await device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: { module, entryPoint: 'main' }
+      });
+    } catch (error) {
+      pipeline = null;
+    }
+    const validationError = await device.popErrorScope();
+    if (pipeline && !validationError) {
+      supported.push(subgroupSize);
+    }
+  }
+  return supported;
+}

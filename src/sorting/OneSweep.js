@@ -6,6 +6,7 @@ import shader16 from '../shaders/onesweep/OneSweep16.wgsl?raw';
 import shader32 from '../shaders/onesweep/OneSweep32.wgsl?raw';
 import shader64 from '../shaders/onesweep/OneSweep64.wgsl?raw';
 import subgroupProbeShader from '../shaders/utils/SubgroupSizeDetect.wgsl?raw';
+import { addSubgroupSizeControl } from '../utils.js';
 
 export class OneSweep {
   static SORT_PASSES = 4;
@@ -20,15 +21,17 @@ export class OneSweep {
   static STATUS_ERROR_COUNT = 3; // Keep in sync with STATUS_ERR_* constants in the shader
   static STATUS_LENGTH = OneSweep.STATUS_ERROR_COUNT;
 
-  constructor(device, maxKeys) {
+  constructor(device, maxKeys, { subgroupSizes = [] } = {}) {
     this.device = device;
     this.maxKeys = maxKeys;
     this.pipelines = null;
+    this.pipelineVariants = new Map();
     this.buffers = null;
     this.bindGroupLayout = null;
     this.timingSupported = device.features.has('timestamp-query');
     this.subgroupSize = 0;
     this.shaderVariantLabel = '';
+    this.subgroupSizes = subgroupSizes;
 
     // instance defaults (may be overridden in init)
     this.blockDim = OneSweep.BLOCK_DIM;
@@ -38,31 +41,14 @@ export class OneSweep {
   }
 
   async init() {
-    let subgroupSize = await this.detectSubgroupSize();
-    const { shaderSource, label, blockDim = OneSweep.BLOCK_DIM, reduceBlockDim = OneSweep.REDUCE_BLOCK_DIM } = this.selectShaderVariant(subgroupSize);
-    this.shaderVariantLabel = label;
-    this.blockDim = blockDim;
-    this.reduceBlockDim = reduceBlockDim;
+    const detectedSubgroupSize = await this.detectSubgroupSize();
+    const autoVariant = this.selectShaderVariant(detectedSubgroupSize);
+    this.shaderVariantLabel = autoVariant.label;
+    this.blockDim = autoVariant.blockDim;
+    this.reduceBlockDim = autoVariant.reduceBlockDim;
     this.partSize = this.blockDim * OneSweep.KEYS_PER_THREAD;
     this.reducePartSize = this.reduceBlockDim * OneSweep.REDUCE_KEYS_PER_THREAD;
-    console.info(`OneSweep: using ${label} shader variant (subgroup size ${subgroupSize}, blockDim ${this.blockDim}).`);
-
-    // Create shader module
-    const shaderModule = this.device.createShaderModule({
-      label: `OneSweep Shader (${label})`,
-      code: shaderSource
-    });
-
-    // Check for compilation errors
-    const compilationInfo = await shaderModule.getCompilationInfo();
-    if (compilationInfo.messages.length > 0) {
-      console.error('OneSweep shader compilation messages:', compilationInfo.messages);
-      for (const msg of compilationInfo.messages) {
-        if (msg.type === 'error') {
-          throw new Error(`Shader compilation error: ${msg.message} at line ${msg.lineNum}`);
-        }
-      }
-    }
+    console.info(`OneSweep: using ${autoVariant.label} shader variant for Auto (subgroup size ${detectedSubgroupSize}, blockDim ${this.blockDim}).`);
 
     // Create bind group layout
     this.bindGroupLayout = this.device.createBindGroupLayout({
@@ -83,27 +69,71 @@ export class OneSweep {
       bindGroupLayouts: [this.bindGroupLayout]
     });
 
-    // Create pipelines
-    this.pipelines = {
-      globalHist: this.device.createComputePipeline({
-        layout: pipelineLayout,
-        compute: { module: shaderModule, entryPoint: 'global_hist' }
-      }),
-      scan: this.device.createComputePipeline({
-        layout: pipelineLayout,
-        compute: { module: shaderModule, entryPoint: 'onesweep_scan' }
-      }),
-      pass: this.device.createComputePipeline({
-        layout: pipelineLayout,
-        compute: { module: shaderModule, entryPoint: 'onesweep_pass' }
-      })
-    };
+    // Pre-build pipeline variants for Auto and every available forced subgroup size
+    this.pipelineVariants.clear();
+    this.pipelineVariants.set(0, await this.createPipelineVariant(autoVariant, pipelineLayout, 0));
+    for (const subgroupSize of this.subgroupSizes) {
+      const variant = this.selectShaderVariant(subgroupSize);
+      try {
+        this.pipelineVariants.set(
+          subgroupSize,
+          await this.createPipelineVariant(variant, pipelineLayout, subgroupSize)
+        );
+      } catch (error) {
+        console.warn(`OneSweep: unable to create pipeline for subgroup size ${subgroupSize}`, error);
+      }
+    }
+    this.pipelines = this.pipelineVariants.get(0).pipelines;
 
     this.createBuffers();
 
     if (this.timingSupported) {
       this.createTimingResources();
     }
+  }
+
+  async createPipelineVariant(variant, pipelineLayout, subgroupSize) {
+    const { shaderSource, label } = variant;
+    const shaderModule = this.device.createShaderModule({
+      label: subgroupSize ? `OneSweep Shader (${label}, subgroup ${subgroupSize})` : `OneSweep Shader (${label})`,
+      code: addSubgroupSizeControl(shaderSource, subgroupSize)
+    });
+
+    // Check for compilation errors
+    const compilationInfo = await shaderModule.getCompilationInfo();
+    if (compilationInfo.messages.length > 0) {
+      console.error('OneSweep shader compilation messages:', compilationInfo.messages);
+      for (const msg of compilationInfo.messages) {
+        if (msg.type === 'error') {
+          throw new Error(`Shader compilation error: ${msg.message} at line ${msg.lineNum}`);
+        }
+      }
+    }
+
+    const createPipeline = (entryPoint) => this.device.createComputePipelineAsync({
+      layout: pipelineLayout,
+      compute: { module: shaderModule, entryPoint }
+    });
+
+    return {
+      pipelines: {
+        globalHist: await createPipeline('global_hist'),
+        scan: await createPipeline('onesweep_scan'),
+        pass: await createPipeline('onesweep_pass')
+      },
+      shaderVariantLabel: label
+    };
+  }
+
+  getPipelineVariant(subgroupSize) {
+    if (!subgroupSize) {
+      return this.pipelineVariants.get(0);
+    }
+    const variant = this.pipelineVariants.get(subgroupSize);
+    if (!variant) {
+      throw new Error(`OneSweep: subgroup size ${subgroupSize} is not supported on this device`);
+    }
+    return variant;
   }
 
   createBuffers() {
@@ -186,7 +216,9 @@ export class OneSweep {
     });
   }
 
-  async sort(data) {
+  async sort(data, subgroupSize = 0) {
+    const variant = this.getPipelineVariant(subgroupSize);
+    const pipelines = variant.pipelines;
     const numKeys = data.length;
     const keys = new Uint32Array(data.map(d => d.key));
     const values = new Uint32Array(data.map(d => d.value));
@@ -268,7 +300,7 @@ export class OneSweep {
           }
         } : {};
         const globalHistPass = encoder.beginComputePass(globalHistPassDesc);
-        globalHistPass.setPipeline(this.pipelines.globalHist);
+        globalHistPass.setPipeline(pipelines.globalHist);
         globalHistPass.setBindGroup(0, bindGroup);
         const globalHistThreadBlocks = Math.ceil(numKeys / this.reducePartSize);
         globalHistPass.dispatchWorkgroups(globalHistThreadBlocks);
@@ -277,7 +309,7 @@ export class OneSweep {
 
       // Scan
       const scanPass = encoder.beginComputePass();
-      scanPass.setPipeline(this.pipelines.scan);
+      scanPass.setPipeline(pipelines.scan);
       scanPass.setBindGroup(0, bindGroup);
       scanPass.dispatchWorkgroups(1);
       scanPass.end();
@@ -290,7 +322,7 @@ export class OneSweep {
         }
       } : {};
       const sweepPass = encoder.beginComputePass(sweepPassDesc);
-      sweepPass.setPipeline(this.pipelines.pass);
+      sweepPass.setPipeline(pipelines.pass);
       sweepPass.setBindGroup(0, bindGroup);
       sweepPass.dispatchWorkgroups(threadBlocks);
       sweepPass.end();
@@ -357,8 +389,9 @@ export class OneSweep {
     return {
       sorted,
       gpuTime,
-      subgroupSize: this.subgroupSize,
-      shaderVariant: this.shaderVariantLabel
+      subgroupSize: subgroupSize || this.subgroupSize,
+      shaderVariant: variant.shaderVariantLabel,
+      requestedSubgroupSize: subgroupSize || 0
     };
   }
 

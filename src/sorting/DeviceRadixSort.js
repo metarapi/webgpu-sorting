@@ -4,6 +4,7 @@
  */
 
 import shader from '../shaders/deviceradix/DeviceRadixSort.wgsl?raw';
+import { addSubgroupSizeControl } from '../utils.js';
 
 export class DeviceRadixSort {
   static SORT_PASSES = 4;
@@ -20,13 +21,15 @@ export class DeviceRadixSort {
   static STATUS_STAGE_NAMES = ['reduce_hist', 'scan', 'dvr_pass'];
   static STATUS_LENGTH = DeviceRadixSort.STATUS_ERROR_COUNT + DeviceRadixSort.SORT_PASSES * DeviceRadixSort.STATUS_STAGE_COUNT;
 
-  constructor(device, maxKeys) {
+  constructor(device, maxKeys, { subgroupSizes = [] } = {}) {
     this.device = device;
     this.maxKeys = maxKeys;
     this.pipelines = null;
+    this.pipelineVariants = new Map();
     this.buffers = null;
     this.bindGroupLayout = null;
     this.timingSupported = device.features.has('timestamp-query');
+    this.subgroupSizes = subgroupSizes;
 
     // Instance-specific workgroup configuration
     this.blockDim = DeviceRadixSort.BLOCK_DIM;
@@ -35,9 +38,6 @@ export class DeviceRadixSort {
   }
 
   async init() {
-    // Create shader module
-    const shaderModule = this.device.createShaderModule({ code: this.shaderSource });
-
     // Create bind group layout
     this.bindGroupLayout = this.device.createBindGroupLayout({
       entries: [
@@ -57,27 +57,57 @@ export class DeviceRadixSort {
       bindGroupLayouts: [this.bindGroupLayout]
     });
 
-    // Create pipelines
-    this.pipelines = {
-      reduceHist: this.device.createComputePipeline({
-        layout: pipelineLayout,
-        compute: { module: shaderModule, entryPoint: 'reduce_hist' }
-      }),
-      scan: this.device.createComputePipeline({
-        layout: pipelineLayout,
-        compute: { module: shaderModule, entryPoint: 'scan' }
-      }),
-      dvrPass: this.device.createComputePipeline({
-        layout: pipelineLayout,
-        compute: { module: shaderModule, entryPoint: 'dvr_pass' }
-      })
-    };
+    // Pre-build pipeline variants for Auto and every available forced subgroup size
+    this.pipelineVariants.clear();
+    for (const subgroupSize of [0, ...this.subgroupSizes]) {
+      try {
+        this.pipelineVariants.set(
+          subgroupSize,
+          await this.createPipelineVariant(pipelineLayout, subgroupSize)
+        );
+      } catch (error) {
+        if (subgroupSize === 0) {
+          throw error;
+        }
+        console.warn(`DeviceRadixSort: unable to create pipeline for subgroup size ${subgroupSize}`, error);
+      }
+    }
+    this.pipelines = this.pipelineVariants.get(0);
 
     this.createBuffers();
 
     if (this.timingSupported) {
       this.createTimingResources();
     }
+  }
+
+  async createPipelineVariant(pipelineLayout, subgroupSize) {
+    const shaderModule = this.device.createShaderModule({
+      label: subgroupSize ? `DeviceRadixSort (subgroup ${subgroupSize})` : 'DeviceRadixSort',
+      code: addSubgroupSizeControl(this.shaderSource, subgroupSize)
+    });
+
+    const createPipeline = (entryPoint) => this.device.createComputePipelineAsync({
+      layout: pipelineLayout,
+      compute: { module: shaderModule, entryPoint }
+    });
+
+    return {
+      reduceHist: await createPipeline('reduce_hist'),
+      scan: await createPipeline('scan'),
+      dvrPass: await createPipeline('dvr_pass')
+    };
+  }
+
+  getPipelines(subgroupSize) {
+    if (!subgroupSize) {
+      return this.pipelineVariants.get(0);
+    }
+    const pipelines = this.pipelineVariants.get(subgroupSize);
+    if (!pipelines) {
+      throw new Error(`DeviceRadixSort: subgroup size ${subgroupSize} is not supported on this device`);
+    }
+    return pipelines;
   }
 
   createBuffers() {
@@ -153,7 +183,8 @@ export class DeviceRadixSort {
     });
   }
 
-  async sort(data) {
+  async sort(data, subgroupSize = 0) {
+    const pipelines = this.getPipelines(subgroupSize);
     const numKeys = data.length;
     const keys = new Uint32Array(data.map(d => d.key));
     const values = new Uint32Array(data.map(d => d.value));
@@ -215,14 +246,14 @@ export class DeviceRadixSort {
         }
       } : {};
       const reducePass = encoder.beginComputePass(reducePassDesc);
-      reducePass.setPipeline(this.pipelines.reduceHist);
+      reducePass.setPipeline(pipelines.reduceHist);
       reducePass.setBindGroup(0, bindGroup);
       reducePass.dispatchWorkgroups(threadBlocks);
       reducePass.end();
 
       // Scan
       const scanPass = encoder.beginComputePass();
-      scanPass.setPipeline(this.pipelines.scan);
+      scanPass.setPipeline(pipelines.scan);
       scanPass.setBindGroup(0, bindGroup);
       scanPass.dispatchWorkgroups(DeviceRadixSort.RADIX);
       scanPass.end();
@@ -235,7 +266,7 @@ export class DeviceRadixSort {
         }
       } : {};
       const dvrPass = encoder.beginComputePass(dvrPassDesc);
-      dvrPass.setPipeline(this.pipelines.dvrPass);
+      dvrPass.setPipeline(pipelines.dvrPass);
       dvrPass.setBindGroup(0, bindGroup);
       dvrPass.dispatchWorkgroups(threadBlocks);
       dvrPass.end();
@@ -316,7 +347,7 @@ export class DeviceRadixSort {
       sorted.push({ key: keysArray[i], value: valuesArray[i] });
     }
 
-    return { sorted, gpuTime, subgroupSizes };
+    return { sorted, gpuTime, subgroupSizes, requestedSubgroupSize: subgroupSize || 0 };
   }
 
   async downloadBuffer(buffer, size) {

@@ -8,6 +8,7 @@ import reduceShader from '../shaders/fidelityfx/radix_sort_reduce.wgsl?raw';
 import scanShader from '../shaders/fidelityfx/radix_sort_scan.wgsl?raw';
 import scanAddShader from '../shaders/fidelityfx/radix_sort_scan_add.wgsl?raw';
 import scatterShader from '../shaders/fidelityfx/radix_sort_scatter.wgsl?raw';
+import { addSubgroupSizeControl } from '../utils.js';
 
 export class FidelityFXSort {
   static ELEMENTS_PER_THREAD = 4;
@@ -18,54 +19,70 @@ export class FidelityFXSort {
   static TOTAL_PASSES = 8; // 32 bits / 4 bits per pass
   static CONSTANTS_SIZE = 32; // 8 * 4 bytes
 
-  constructor(device, maxKeys) {
+  constructor(device, maxKeys, { subgroupSizes = [] } = {}) {
     this.device = device;
     this.maxKeys = maxKeys;
     this.pipelines = null;
+    this.pipelineVariants = new Map();
     this.buffers = null;
     this.constantsBuffer = null;
     this.timingSupported = device.features.has('timestamp-query');
+    this.subgroupSizes = subgroupSizes;
   }
 
   async init() {
-    // Create shader modules
-    this.shaders = {
-      count: this.device.createShaderModule({ code: countShader }),
-      reduce: this.device.createShaderModule({ code: reduceShader }),
-      scan: this.device.createShaderModule({ code: scanShader }),
-      scanAdd: this.device.createShaderModule({ code: scanAddShader }),
-      scatter: this.device.createShaderModule({ code: scatterShader })
-    };
-
-    // Create pipelines
-    this.pipelines = {
-      count: this.device.createComputePipeline({
-        layout: 'auto',
-        compute: { module: this.shaders.count, entryPoint: 'main' }
-      }),
-      reduce: this.device.createComputePipeline({
-        layout: 'auto',
-        compute: { module: this.shaders.reduce, entryPoint: 'main' }
-      }),
-      scan: this.device.createComputePipeline({
-        layout: 'auto',
-        compute: { module: this.shaders.scan, entryPoint: 'main' }
-      }),
-      scanAdd: this.device.createComputePipeline({
-        layout: 'auto',
-        compute: { module: this.shaders.scanAdd, entryPoint: 'main' }
-      }),
-      scatter: this.device.createComputePipeline({
-        layout: 'auto',
-        compute: { module: this.shaders.scatter, entryPoint: 'main' }
-      })
-    };
+    // Pre-build pipeline variants for Auto and every available forced subgroup size
+    this.pipelineVariants.clear();
+    for (const subgroupSize of [0, ...this.subgroupSizes]) {
+      try {
+        this.pipelineVariants.set(subgroupSize, await this.createPipelineVariant(subgroupSize));
+      } catch (error) {
+        if (subgroupSize === 0) {
+          throw error;
+        }
+        console.warn(`FidelityFXSort: unable to create pipeline for subgroup size ${subgroupSize}`, error);
+      }
+    }
+    this.pipelines = this.pipelineVariants.get(0);
 
     this.createBuffers();
     
     if (this.timingSupported) {
       this.createTimingResources();
     }
+  }
+
+  async createPipelineVariant(subgroupSize) {
+    const sources = {
+      count: countShader,
+      reduce: reduceShader,
+      scan: scanShader,
+      scanAdd: scanAddShader,
+      scatter: scatterShader
+    };
+    const pipelines = {};
+    for (const [name, source] of Object.entries(sources)) {
+      const shaderModule = this.device.createShaderModule({
+        label: subgroupSize ? `FidelityFX ${name} (subgroup ${subgroupSize})` : `FidelityFX ${name}`,
+        code: addSubgroupSizeControl(source, subgroupSize)
+      });
+      pipelines[name] = await this.device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: { module: shaderModule, entryPoint: 'main' }
+      });
+    }
+    return pipelines;
+  }
+
+  getPipelines(subgroupSize) {
+    if (!subgroupSize) {
+      return this.pipelineVariants.get(0);
+    }
+    const pipelines = this.pipelineVariants.get(subgroupSize);
+    if (!pipelines) {
+      throw new Error(`FidelityFXSort: subgroup size ${subgroupSize} is not supported on this device`);
+    }
+    return pipelines;
   }
 
   createBuffers() {
@@ -173,7 +190,8 @@ export class FidelityFXSort {
     };
   }
 
-  async sort(data) {
+  async sort(data, subgroupSize = 0) {
+    const pipelines = this.getPipelines(subgroupSize);
     const numKeys = data.length;
     const keys = new Uint32Array(data.map(d => d.key));
     const values = new Uint32Array(data.map(d => d.value));
@@ -190,7 +208,7 @@ export class FidelityFXSort {
       const shift = pass * FidelityFXSort.SORT_BITS_PER_PASS;
       const isFirstPass = pass === 0;
       const isLastPass = pass === FidelityFXSort.TOTAL_PASSES - 1;
-      sourceIndex = this.encodeSortPass(encoder, numKeys, shift, sourceIndex, isFirstPass, isLastPass, pass);
+      sourceIndex = this.encodeSortPass(encoder, numKeys, shift, sourceIndex, isFirstPass, isLastPass, pass, pipelines);
     }
 
     if (this.timingSupported) {
@@ -223,10 +241,10 @@ export class FidelityFXSort {
       sorted.push({ key: keysArray[i], value: valuesArray[i] });
     }
 
-    return { sorted, gpuTime };
+    return { sorted, gpuTime, requestedSubgroupSize: subgroupSize || 0 };
   }
 
-  encodeSortPass(encoder, numKeys, shift, sourceIndex, isFirstPass = false, isLastPass = false, passIndex = 0) {
+  encodeSortPass(encoder, numKeys, shift, sourceIndex, isFirstPass = false, isLastPass = false, passIndex = 0, pipelines = this.pipelines) {
     const constants = this.calculateConstants(numKeys, shift);
     const constantsData = new Int32Array([
       constants.numKeys,
@@ -262,14 +280,14 @@ export class FidelityFXSort {
     } : {};
     const countPass = encoder.beginComputePass(countPassDesc);
     const countBindGroup = this.device.createBindGroup({
-      layout: this.pipelines.count.getBindGroupLayout(0),
+      layout: pipelines.count.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.constantsBuffer } },
         { binding: 1, resource: { buffer: this.keysBuffers[sourceIndex] } },
         { binding: 2, resource: { buffer: this.sumTableBuffer } }
       ]
     });
-    countPass.setPipeline(this.pipelines.count);
+    countPass.setPipeline(pipelines.count);
     countPass.setBindGroup(0, countBindGroup);
     countPass.dispatchWorkgroups(constants.numThreadGroups);
     countPass.end();
@@ -277,14 +295,14 @@ export class FidelityFXSort {
     // Reduce pass
     const reducePass = encoder.beginComputePass();
     const reduceBindGroup = this.device.createBindGroup({
-      layout: this.pipelines.reduce.getBindGroupLayout(0),
+      layout: pipelines.reduce.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.constantsBuffer } },
         { binding: 1, resource: { buffer: this.sumTableBuffer } },
         { binding: 2, resource: { buffer: this.reduceTableBuffer } }
       ]
     });
-    reducePass.setPipeline(this.pipelines.reduce);
+    reducePass.setPipeline(pipelines.reduce);
     reducePass.setBindGroup(0, reduceBindGroup);
     reducePass.dispatchWorkgroups(constants.numScanValues);
     reducePass.end();
@@ -292,14 +310,14 @@ export class FidelityFXSort {
     // Scan pass
     const scanPass = encoder.beginComputePass();
     const scanBindGroup = this.device.createBindGroup({
-      layout: this.pipelines.scan.getBindGroupLayout(0),
+      layout: pipelines.scan.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.constantsBuffer } },
         { binding: 1, resource: { buffer: this.reduceTableBuffer } },
         { binding: 2, resource: { buffer: this.scanScratchBuffer } }
       ]
     });
-    scanPass.setPipeline(this.pipelines.scan);
+    scanPass.setPipeline(pipelines.scan);
     scanPass.setBindGroup(0, scanBindGroup);
     const numScanWorkgroups = Math.ceil(constants.numScanValues / 
       (FidelityFXSort.ELEMENTS_PER_THREAD * FidelityFXSort.THREADGROUP_SIZE));
@@ -309,14 +327,14 @@ export class FidelityFXSort {
     // Scan add pass
     const scanAddPass = encoder.beginComputePass();
     const scanAddBindGroup = this.device.createBindGroup({
-      layout: this.pipelines.scanAdd.getBindGroupLayout(0),
+      layout: pipelines.scanAdd.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.constantsBuffer } },
         { binding: 1, resource: { buffer: this.sumTableBuffer } },
         { binding: 2, resource: { buffer: this.scanScratchBuffer } }
       ]
     });
-    scanAddPass.setPipeline(this.pipelines.scanAdd);
+    scanAddPass.setPipeline(pipelines.scanAdd);
     scanAddPass.setBindGroup(0, scanAddBindGroup);
     scanAddPass.dispatchWorkgroups(constants.numScanValues);
     scanAddPass.end();
@@ -330,7 +348,7 @@ export class FidelityFXSort {
     } : {};
     const scatterPass = encoder.beginComputePass(scatterPassDesc);
     const scatterBindGroup = this.device.createBindGroup({
-      layout: this.pipelines.scatter.getBindGroupLayout(0),
+      layout: pipelines.scatter.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.constantsBuffer } },
         { binding: 1, resource: { buffer: this.keysBuffers[sourceIndex] } },
@@ -340,7 +358,7 @@ export class FidelityFXSort {
         { binding: 5, resource: { buffer: this.valuesBuffers[destIndex] } }
       ]
     });
-    scatterPass.setPipeline(this.pipelines.scatter);
+    scatterPass.setPipeline(pipelines.scatter);
     scatterPass.setBindGroup(0, scatterBindGroup);
     scatterPass.dispatchWorkgroups(constants.numThreadGroups);
     scatterPass.end();
